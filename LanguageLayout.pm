@@ -41,7 +41,10 @@ sub discover {
   my $data=read_bytes($fh,$base,$entry,"webview/assets/$name");my $matches=0;
   while($data=~/([A-Za-z_\$][A-Za-z0-9_\$]*\?\.get\((["`])enable_i18n\2,!1\))|(!0\/\*offline-zh\*\/)/g){
    my $is_original=defined($1);my $at=$-[0];my $start=$at>700?$at-700:0;my $context=substr($data,$start,1500);
-   die "发现额外或未知上下文语言开关：$name；停止猜测\n" unless $context=~/localeOverride/ && $context=~/locale_source/;
+   # Electron app bundles may contain unrelated flags with the same name.
+   # Only count the gate when the surrounding provider also selects locale source.
+   next if $is_original && !($context=~/localeOverride/ && $context=~/locale_source/);
+   die "补丁标记上下文不匹配：$name；停止猜测\n" if !$is_original && !($context=~/localeOverride/ && $context=~/locale_source/);
    $is_original ? $original++ : $patched++;$matches++;
   }
   if($matches){read_checked($fh,$base,$entry,"webview/assets/$name");push @modules,{name=>$name,entry=>$entry};}
@@ -57,8 +60,8 @@ sub discover {
 }
 sub language_modules {my $result=discover(@_);return @{$result->{modules}};}
 sub locale_evidence {
- my($index,$fh,$base)=@_;
- my $menu=lookup_entry($index,'native-menu-locales/zh-CN.json');die "缺少简体中文菜单\n" unless $menu;
+ my($index,$fh,$base,$menu_index)=@_;$menu_index//=$index;
+ my $menu=lookup_entry($menu_index,'native-menu-locales/zh-CN.json');die "缺少简体中文菜单\n" unless $menu;
  my $result=discover(@_);my $prefix='自动扫描'.$result->{scanned}.'个JS资源；';
  return $prefix.'发现旧版内置简体中文模块：'.join(', ',@{$result->{legacy}}) if @{$result->{legacy}};
  return $prefix.'发现简体中文注册表：'.join(', ',@{$result->{registries}}).'；翻译仍由原加载器加载，离线完整性待实机确认' if @{$result->{registries}};

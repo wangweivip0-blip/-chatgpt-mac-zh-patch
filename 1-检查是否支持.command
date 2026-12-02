@@ -17,7 +17,7 @@ source_app="${source_app:A}"
 identity=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$source_app/Contents/Info.plist")
 [[ "$identity" == com.openai.codex ]] || { print "所选应用不是 com.openai.codex。"; exit 1; }
 print "应用路径：$source_app"
-print "应用版本：$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_app/Contents/Info.plist")"
+print "应用版本：$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_app/Contents/Info.plist") / $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$source_app/Contents/Info.plist")"
 /usr/bin/perl ./locale-tool.pl --check "$source_app"
 if /usr/bin/perl ./patch-state.pl "$source_app"; then
   /usr/bin/codesign --verify --deep --strict "$source_app"

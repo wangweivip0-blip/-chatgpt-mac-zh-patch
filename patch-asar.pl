@@ -9,33 +9,38 @@ use Encode qw(encode_utf8);
 use Cwd qw(abs_path);
 use FindBin qw($Bin);
 use lib $Bin;
+use AppArchive qw(open_asar select_language_archive);
 use LanguageLayout qw(language_modules locale_evidence read_checked lookup_entry);
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 my ($mode,$app,$backup)=@ARGV;
 die "用法：patch-asar.pl --inspect|--patch 应用.app路径\n" unless defined($app) && $mode =~ /^--(?:inspect|patch)$/;
-die "原位修改必须提供独立的完整应用备份路径。\n" if $mode eq '--patch' && (!defined($backup) || !-f "$backup/Contents/Resources/app.asar" || abs_path($backup) eq abs_path($app));
+die "原位修改必须提供独立的完整应用备份路径。\n" if $mode eq '--patch' && (!defined($backup) || !-d "$backup/Contents/Resources" || abs_path($backup) eq abs_path($app));
 if ($mode eq '--patch') {
  die "必须先取得安装位置操作锁。\n" unless -d "$app.zh-repair.lock";
  for my $candidate ($backup,$app) {
   system($^X,"$Bin/verify-tree.pl",'--verify',$candidate,"$backup.manifest.json")==0 or die "原安装或完整备份校验失败，未修改。\n";
  }
 }
-my $asar="$app/Contents/Resources/app.asar";
-open my $f,($mode eq '--patch'?'+<:raw':'<:raw'),$asar or die "无法打开 ASAR：$!\n";
-read($f,my $head,16)==16 or die "ASAR 头不完整\n";
-my @n=unpack('V4',$head);
-die "不支持的 ASAR 头\n" unless $n[0]==4 && $n[3]>0 && $n[3]<100_000_000 && $n[1]>=8 && $n[3]<=$n[1]-8;
-read($f,my $header,$n[3])==$n[3] or die "ASAR 索引不完整\n";
+my $archive_name=select_language_archive($app);
+my $asar="$app/Contents/Resources/$archive_name";
+my $archive=open_asar($asar,$mode eq '--patch'?'write':'read');
+my($f,$head,$header,$idx,$base)=@$archive{qw(fh head header index base)};
 if ($mode eq '--patch') {
- open my $original,'<:raw',"$backup/Contents/Resources/app.asar" or die "无法读取备份索引\n";
- read($original,my $saved,16+$n[3])==16+$n[3] or die "备份索引不完整\n";
- close $original;
+ my $backup_archive=select_language_archive($backup);
+ die "备份与当前应用的界面资源包类型不同，停止。\n" unless $backup_archive eq $archive_name;
+ my $saved_archive=open_asar("$backup/Contents/Resources/$archive_name",'read');
+ my $saved=$saved_archive->{head}.$saved_archive->{header};
+ close $saved_archive->{fh};
  die "备份与待修改应用不一致，停止。\n" unless $saved eq $head.$header;
 }
-my $idx=decode_json($header); my $base=8+$n[1];
 my $assets=$idx->{files}{webview}{files}{assets}{files} // die "无已知界面资源目录\n";
-print locale_evidence($idx,$f,$base)."\n";
+my $menu_idx=$idx;
+if (!lookup_entry($menu_idx,'native-menu-locales/zh-CN.json')) {
+ my $menu_archive=open_asar("$app/Contents/Resources/app.asar",'read');
+ $menu_idx=$menu_archive->{index};
+}
+print locale_evidence($idx,$f,$base,$menu_idx)."\n";
 my @hits;
 for my $module (language_modules($idx,$f,$base)) {
  my $name=$module->{name};my $entry=$module->{entry};
@@ -53,7 +58,7 @@ die "源界面文件 SHA256 不匹配，停止。\n" unless sha256_hex($data) eq
 my $bs=$integrity->{blockSize}; my @oldblocks;
 for(my $pos=0;$pos<length($data);$pos+=$bs){push @oldblocks,sha256_hex(substr($data,$pos,$bs));}
 die "源分块校验不匹配\n" unless encode_json(\@oldblocks) eq encode_json($integrity->{blocks});
-print "已识别中文资源与语言加载开关。\n目标模块：webview/assets/$hit->{name}\n";
+print "已识别中文资源与语言加载开关。\n目标资源包：$archive_name\n目标模块：webview/assets/$hit->{name}\n";
 
 my $replacement='!0/*offline-zh*/';
 die "替换式超出原长度\n" if length($replacement)>length($hit->{old});
@@ -84,11 +89,12 @@ die "新校验索引不一致\n" unless $checked->{hash} eq $newhash && encode_j
 my $plist="$app/Contents/Info.plist";
 open my $pl,'-|','/usr/bin/plutil','-extract','ElectronAsarIntegrity','json','-o','-',$plist or die "无法读取应用完整性字典\n";
 my $pljson=do {local $/;<$pl>};close $pl or die "无法解析应用完整性字典\n";
-my $dict=decode_json($pljson);
-die "Info.plist 与 ASAR 头摘要不一致\n" unless $dict->{'Resources/app.asar'}{hash} eq sha256_hex($header) && $dict->{'Resources/app.asar'}{algorithm} eq 'SHA256';
+my $dict=decode_json($pljson);my $resource_key="Resources/$archive_name";
+die "Info.plist 缺少目标 ASAR 完整性记录\n" unless ref($dict->{$resource_key}) eq 'HASH' && $dict->{$resource_key}{algorithm} eq 'SHA256';
+die "Info.plist 与 ASAR 头摘要不一致\n" unless $dict->{$resource_key}{hash} eq sha256_hex($header);
 my $digest_input=join('',map {$_.$dict->{$_}{algorithm}.$dict->{$_}{hash}} sort keys %$dict);
 my $olddigest=sha256($digest_input);
-$dict->{'Resources/app.asar'}{hash}=sha256_hex($newheader);
+$dict->{$resource_key}{hash}=sha256_hex($newheader);
 my $newdigest=sha256(join('',map {$_.$dict->{$_}{algorithm}.$dict->{$_}{hash}} sort keys %$dict));
 my $frameworks="$app/Contents/Frameworks";
 opendir my $dh,$frameworks or die "找不到框架目录\n";
@@ -109,7 +115,7 @@ seek($f,16,0) or die "索引定位失败\n";print {$f} $newheader or die "索引
 seek($f,$base+$v->{offset},0) or die "资源定位失败\n";print {$f} $patched or die "资源写入失败\n";
 close $f or die "ASAR 关闭失败\n";
 my $headerhash=sha256_hex($newheader);
-my $rc=system('/usr/libexec/PlistBuddy','-c',"Set :ElectronAsarIntegrity:Resources/app.asar:hash $headerhash",$plist);
+my $rc=system('/usr/libexec/PlistBuddy','-c',"Set :ElectronAsarIntegrity:$resource_key:hash $headerhash",$plist);
 die "更新应用 ASAR 完整性失败；请弃用这个目标应用。\n" unless $rc==0;
 open my $out,'+<:raw',$binary or die "无法更新目标应用框架摘要\n";
 for my $slot(@slots){seek($out,$slot,0) or die "框架定位失败\n";print {$out} $newdigest or die "框架摘要写入失败\n";}

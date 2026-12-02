@@ -5,6 +5,7 @@ use utf8;
 use JSON::PP;
 use FindBin qw($Bin);
 use lib $Bin;
+use AppArchive qw(open_asar select_language_archive);
 use LanguageLayout qw(locale_evidence);
 use File::Path qw(make_path);
 use File::Spec;
@@ -37,14 +38,16 @@ sub inspect_app {
  my @cmd=('/usr/libexec/PlistBuddy','-c','Print :CFBundleIdentifier',$plist);
  open my $ph,'-|',@cmd or die "无法检查应用标识\n"; my $id=<$ph>//''; close $ph; chomp $id;
  die "该应用并非 com.openai.codex，停止操作。\n" unless $id eq 'com.openai.codex';
- my $asar="$app/Contents/Resources/app.asar";
- open my $f,'<:raw',$asar or die "无法读取 app.asar；该版本布局可能不同。\n";
- read($f,my $h,16)==16 or die "ASAR 文件头不完整\n";
- my @n=unpack('V4',$h); die "ASAR 索引尺寸异常\n" if $n[3]>100_000_000 || $n[1]<8;
- read($f,my $json,$n[3])==$n[3] or die "ASAR 索引不完整\n";
- my $idx=decode_json($json); my $assets=$idx->{files}{webview}{files}{assets}{files}//{};
- my $evidence=locale_evidence($idx,$f,8+$n[1]);
- print "应用：$app\n中文菜单：存在\n$evidence\n配置：$config\n";
+ my $archive_name=select_language_archive($app);
+ my $archive=open_asar("$app/Contents/Resources/$archive_name",'read');
+ my($f,$idx,$base)=@$archive{qw(fh index base)};
+ my $menu_idx=$idx;
+ if (!LanguageLayout::lookup_entry($menu_idx,'native-menu-locales/zh-CN.json')) {
+  my $menu_archive=open_asar("$app/Contents/Resources/app.asar",'read');
+  $menu_idx=$menu_archive->{index};
+ }
+ my $evidence=locale_evidence($idx,$f,$base,$menu_idx);
+ print "应用：$app\n界面资源包：$archive_name\n中文菜单：存在\n$evidence\n配置：$config\n";
  close $f;
 }
 die "不支持符号链接形式的配置文件，请手动检查后操作。\n" if -l $config;
